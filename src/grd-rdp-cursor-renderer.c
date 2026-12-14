@@ -258,6 +258,8 @@ submit_cursor_fastpath (GrdRdpCursorRenderer *cursor_renderer,
                         GrdRdpCursorUpdate   *cursor_update,
                         uint8_t              *xor_mask,
                         uint32_t              xor_mask_length,
+                        uint8_t              *and_mask,
+                        uint32_t              and_mask_length,
                         uint32_t              cache_index)
 {
   rdpContext *rdp_context = cursor_renderer->rdp_context;
@@ -275,10 +277,10 @@ submit_cursor_fastpath (GrdRdpCursorRenderer *cursor_renderer,
       pointer_color->hotSpotY = cursor_update->hotspot_y;
       pointer_color->width = cursor_update->width;
       pointer_color->height = cursor_update->height;
-      pointer_color->lengthAndMask = 0;
+      pointer_color->lengthAndMask = and_mask_length;
       pointer_color->lengthXorMask = xor_mask_length;
       pointer_color->xorMaskData = xor_mask;
-      pointer_color->andMaskData = NULL;
+      pointer_color->andMaskData = and_mask;
 
       rdp_update->pointer->PointerNew (rdp_context, &pointer_new);
     }
@@ -290,10 +292,10 @@ submit_cursor_fastpath (GrdRdpCursorRenderer *cursor_renderer,
       pointer_large.hotSpotY = cursor_update->hotspot_y;
       pointer_large.width = cursor_update->width;
       pointer_large.height = cursor_update->height;
-      pointer_large.lengthAndMask = 0;
+      pointer_large.lengthAndMask = and_mask_length;
       pointer_large.lengthXorMask = xor_mask_length;
       pointer_large.xorMaskData = xor_mask;
-      pointer_large.andMaskData = NULL;
+      pointer_large.andMaskData = and_mask;
 
       rdp_update->pointer->PointerLarge (rdp_context, &pointer_large);
     }
@@ -307,8 +309,11 @@ submit_cursor (GrdRdpCursorRenderer *cursor_renderer,
   uint32_t width = cursor_update->width;
   uint32_t height = cursor_update->height;
   g_autofree uint8_t *xor_mask = NULL;
+  g_autofree uint8_t *and_mask = NULL;
   uint32_t xor_mask_length;
+  uint32_t and_mask_length;
   uint32_t stride;
+  uint32_t and_stride;
   uint8_t *src_data, *dst_data;
   uint8_t r, g, b, a;
   uint32_t x, y;
@@ -317,6 +322,10 @@ submit_cursor (GrdRdpCursorRenderer *cursor_renderer,
 
   xor_mask_length = height * stride * sizeof (uint8_t);
   xor_mask = g_malloc0 (xor_mask_length);
+
+  and_stride = ((width + 15) / 16) * 2;
+  and_mask_length = height * and_stride;
+  and_mask = g_malloc0 (and_mask_length);
 
   for (y = 0; y < height; ++y)
     {
@@ -334,11 +343,15 @@ submit_cursor (GrdRdpCursorRenderer *cursor_renderer,
           *dst_data++ = g;
           *dst_data++ = r;
           *dst_data++ = a;
+
+          if (a == 0)
+            and_mask[y * and_stride + x / 8] |= 1 << (7 - (x % 8));
         }
     }
 
   submit_cursor_fastpath (cursor_renderer, cursor_update,
-                          xor_mask, xor_mask_length, cache_index);
+                          xor_mask, xor_mask_length,
+                          and_mask, and_mask_length, cache_index);
 }
 
 static gboolean
