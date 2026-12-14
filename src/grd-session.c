@@ -25,6 +25,7 @@
 
 #include "grd-session.h"
 
+#include <gio/gio.h>
 #include <gio/gunixfdlist.h>
 #include <glib-object.h>
 #include <glib-unix.h>
@@ -127,6 +128,9 @@ typedef struct _GrdSessionPrivate
   struct xkb_context *xkb_context;
   struct xkb_keymap *xkb_keymap;
   struct xkb_state *xkb_state;
+  uint32_t xkb_depressed_mods;
+  uint32_t xkb_latched_mods;
+  uint32_t xkb_locked_mods;
 
   GCancellable *cancellable;
 
@@ -474,23 +478,19 @@ grd_session_notify_keyboard_keycode (GrdSession  *session,
 }
 
 static gboolean
-pick_keycode_for_keysym_in_current_group (GrdSession *session,
-                                          uint32_t    keysym,
-                                          uint32_t   *keycode_out,
-                                          uint32_t   *level_out)
+pick_keycode_for_keysym_in_group (GrdSession *session,
+                                  uint32_t    keysym,
+                                  uint32_t    layout,
+                                  uint32_t   *keycode_out,
+                                  uint32_t   *level_out)
 {
   GrdSessionPrivate *priv = grd_session_get_instance_private (session);
-  struct xkb_keymap *xkb_keymap;
-  struct xkb_state  *xkb_state;
-  uint32_t keycode, layout;
+  struct xkb_keymap *xkb_keymap = priv->xkb_keymap;
+  uint32_t keycode;
   xkb_keycode_t min_keycode, max_keycode;
 
   g_assert (keycode_out);
 
-  xkb_keymap = priv->xkb_keymap;
-  xkb_state = priv->xkb_state;
-
-  layout = xkb_state_serialize_layout (xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
   min_keycode = xkb_keymap_min_keycode (xkb_keymap);
   max_keycode = xkb_keymap_max_keycode (xkb_keymap);
   for (keycode = min_keycode; keycode < max_keycode; keycode++)
@@ -521,10 +521,243 @@ pick_keycode_for_keysym_in_current_group (GrdSession *session,
   return FALSE;
 }
 
+static gboolean
+pick_keycode_for_keysym_in_current_group (GrdSession *session,
+                                          uint32_t    keysym,
+                                          uint32_t   *keycode_out,
+                                          uint32_t   *level_out)
+{
+  GrdSessionPrivate *priv = grd_session_get_instance_private (session);
+  uint32_t layout;
+
+  layout = xkb_state_serialize_layout (priv->xkb_state,
+                                       XKB_STATE_LAYOUT_EFFECTIVE);
+
+  return pick_keycode_for_keysym_in_group (session, keysym, layout,
+                                           keycode_out, level_out);
+}
+
+static gboolean
+pick_keycode_for_keysym_in_any_group (GrdSession *session,
+                                      uint32_t    keysym,
+                                      uint32_t   *layout_out,
+                                      uint32_t   *keycode_out,
+                                      uint32_t   *level_out)
+{
+  GrdSessionPrivate *priv = grd_session_get_instance_private (session);
+  uint32_t n_layouts;
+  uint32_t layout;
+
+  n_layouts = xkb_keymap_num_layouts (priv->xkb_keymap);
+  for (layout = 0; layout < n_layouts; layout++)
+    {
+      if (pick_keycode_for_keysym_in_group (session, keysym, layout,
+                                            keycode_out, level_out))
+        {
+          if (layout_out)
+            *layout_out = layout;
+          return TRUE;
+        }
+    }
+
+  return FALSE;
+}
+
 static uint32_t
 xkb_keycode_to_evdev (uint32_t xkb_keycode)
 {
   return xkb_keycode - 8;
+}
+
+#define MAX_SHORTCUT_EVCODES 8
+
+typedef struct
+{
+  uint32_t evcodes[MAX_SHORTCUT_EVCODES];
+  xkb_mod_index_t mod_indices[MAX_SHORTCUT_EVCODES];
+  guint n_evcodes;
+} LayoutSwitchShortcut;
+
+static gboolean
+parse_layout_switch_accelerator (GrdSession           *session,
+                                 const char           *accelerator,
+                                 LayoutSwitchShortcut *shortcut)
+{
+  GrdSessionPrivate *priv = grd_session_get_instance_private (session);
+  const char *p = accelerator;
+  xkb_keysym_t keysym;
+  uint32_t keycode, level, layout;
+
+  shortcut->n_evcodes = 0;
+
+  while (*p == '<')
+    {
+      const char *end = strchr (p, '>');
+      g_autofree char *modifier = NULL;
+      const char *mod_name;
+      uint32_t evcode;
+
+      if (!end || shortcut->n_evcodes >= MAX_SHORTCUT_EVCODES - 1)
+        return FALSE;
+
+      modifier = g_strndup (p + 1, end - p - 1);
+      if (g_ascii_strcasecmp (modifier, "shift") == 0)
+        {
+          evcode = KEY_LEFTSHIFT;
+          mod_name = XKB_MOD_NAME_SHIFT;
+        }
+      else if (g_ascii_strcasecmp (modifier, "control") == 0 ||
+               g_ascii_strcasecmp (modifier, "ctrl") == 0 ||
+               g_ascii_strcasecmp (modifier, "primary") == 0)
+        {
+          evcode = KEY_LEFTCTRL;
+          mod_name = XKB_MOD_NAME_CTRL;
+        }
+      else if (g_ascii_strcasecmp (modifier, "alt") == 0)
+        {
+          evcode = KEY_LEFTALT;
+          mod_name = XKB_MOD_NAME_ALT;
+        }
+      else if (g_ascii_strcasecmp (modifier, "super") == 0 ||
+               g_ascii_strcasecmp (modifier, "meta") == 0)
+        {
+          evcode = KEY_LEFTMETA;
+          mod_name = XKB_MOD_NAME_LOGO;
+        }
+      else
+        {
+          return FALSE;
+        }
+
+      shortcut->evcodes[shortcut->n_evcodes] = evcode;
+      shortcut->mod_indices[shortcut->n_evcodes] =
+        xkb_keymap_mod_get_index (priv->xkb_keymap, mod_name);
+      shortcut->n_evcodes++;
+      p = end + 1;
+    }
+
+  if (*p == '\0' || shortcut->n_evcodes >= MAX_SHORTCUT_EVCODES)
+    return FALSE;
+
+  keysym = xkb_keysym_from_name (p, XKB_KEYSYM_CASE_INSENSITIVE);
+  if (keysym == XKB_KEY_NoSymbol ||
+      !pick_keycode_for_keysym_in_any_group (session, keysym, &layout,
+                                             &keycode, &level))
+    return FALSE;
+
+  shortcut->evcodes[shortcut->n_evcodes] = xkb_keycode_to_evdev (keycode);
+  shortcut->mod_indices[shortcut->n_evcodes] = XKB_MOD_INVALID;
+  shortcut->n_evcodes++;
+
+  return TRUE;
+}
+
+static gboolean
+get_layout_switch_shortcut (GrdSession           *session,
+                            gboolean              backward,
+                            LayoutSwitchShortcut *shortcut)
+{
+  g_autoptr (GSettings) settings = NULL;
+  g_auto (GStrv) accelerators = NULL;
+  guint i;
+
+  settings = g_settings_new ("org.gnome.desktop.wm.keybindings");
+  accelerators = g_settings_get_strv (settings,
+                                      backward
+                                        ? "switch-input-source-backward"
+                                        : "switch-input-source");
+  for (i = 0; accelerators[i]; i++)
+    {
+      if (parse_layout_switch_accelerator (session, accelerators[i],
+                                           shortcut))
+        return TRUE;
+    }
+
+  return FALSE;
+}
+
+static gboolean
+has_non_shift_modifiers_depressed (GrdSession *session)
+{
+  GrdSessionPrivate *priv = grd_session_get_instance_private (session);
+
+  return xkb_state_mod_name_is_active (priv->xkb_state, XKB_MOD_NAME_CTRL,
+                                       XKB_STATE_MODS_DEPRESSED) ||
+         xkb_state_mod_name_is_active (priv->xkb_state, XKB_MOD_NAME_ALT,
+                                       XKB_STATE_MODS_DEPRESSED) ||
+         xkb_state_mod_name_is_active (priv->xkb_state, XKB_MOD_NAME_LOGO,
+                                       XKB_STATE_MODS_DEPRESSED);
+}
+
+static gboolean
+switch_layout_to_group (GrdSession *session,
+                        uint32_t    target_layout)
+{
+  GrdSessionPrivate *priv = grd_session_get_instance_private (session);
+  uint32_t n_layouts;
+  uint32_t current_layout;
+  uint32_t forward_steps, backward_steps, steps;
+  gboolean backward;
+  LayoutSwitchShortcut shortcut;
+  uint32_t i, step;
+
+  if (!priv->xkb_keymap || !priv->xkb_state || !priv->ei_keyboard)
+    return FALSE;
+
+  n_layouts = xkb_keymap_num_layouts (priv->xkb_keymap);
+  current_layout = xkb_state_serialize_layout (priv->xkb_state,
+                                               XKB_STATE_LAYOUT_EFFECTIVE);
+  if (target_layout >= n_layouts)
+    return FALSE;
+  if (target_layout == current_layout)
+    return TRUE;
+  if (n_layouts <= 1)
+    return FALSE;
+
+  forward_steps = (target_layout + n_layouts - current_layout) % n_layouts;
+  backward_steps = (current_layout + n_layouts - target_layout) % n_layouts;
+  backward = backward_steps < forward_steps;
+  steps = backward ? backward_steps : forward_steps;
+
+  if (!get_layout_switch_shortcut (session, backward, &shortcut))
+    return FALSE;
+
+  for (step = 0; step < steps; step++)
+    {
+      gboolean pressed[MAX_SHORTCUT_EVCODES] = { 0 };
+
+      for (i = 0; i < shortcut.n_evcodes; i++)
+        {
+          if (shortcut.mod_indices[i] != XKB_MOD_INVALID &&
+              xkb_state_mod_index_is_active (priv->xkb_state,
+                                             shortcut.mod_indices[i],
+                                             XKB_STATE_MODS_DEPRESSED))
+            continue;
+
+          ei_device_keyboard_key (priv->ei_keyboard,
+                                  shortcut.evcodes[i], TRUE);
+          ei_device_frame (priv->ei_keyboard, g_get_monotonic_time ());
+          pressed[i] = TRUE;
+        }
+
+      for (i = shortcut.n_evcodes; i-- > 0;)
+        {
+          if (!pressed[i])
+            continue;
+
+          ei_device_keyboard_key (priv->ei_keyboard,
+                                  shortcut.evcodes[i], FALSE);
+          ei_device_frame (priv->ei_keyboard, g_get_monotonic_time ());
+        }
+    }
+
+  xkb_state_update_mask (priv->xkb_state,
+                         priv->xkb_depressed_mods,
+                         priv->xkb_latched_mods,
+                         priv->xkb_locked_mods,
+                         0, 0, target_layout);
+
+  return TRUE;
 }
 
 static void
@@ -617,8 +850,28 @@ grd_session_notify_keyboard_keysym (GrdSession *session,
                                                  keysym,
                                                  &keycode, &level))
     {
-      g_warning ("No keycode found for keyval %x in current group", keysym);
-      return;
+      uint32_t target_layout = 0;
+      uint32_t target_keycode = 0;
+      uint32_t target_level = 0;
+
+      if (!has_non_shift_modifiers_depressed (session) &&
+          pick_keycode_for_keysym_in_any_group (session, keysym,
+                                                &target_layout,
+                                                &target_keycode,
+                                                &target_level) &&
+          switch_layout_to_group (session, target_layout))
+        {
+          g_debug ("Switched input source to layout %u for keysym 0x%x",
+                   target_layout, keysym);
+          keycode = target_keycode;
+          level = target_level;
+        }
+      else
+        {
+          g_warning ("No keycode found for keyval %x in current group",
+                     keysym);
+          return;
+        }
     }
 
   evcode = xkb_keycode_to_evdev (keycode);
@@ -1525,15 +1778,25 @@ grd_ei_source_dispatch (gpointer user_data)
             maybe_dispose_ei_touch (session);
           break;
         case EI_EVENT_KEYBOARD_MODIFIERS:
-          if (priv->xkb_keymap)
+          if (priv->xkb_keymap && priv->xkb_state)
             {
               GrdSessionClass *klass = GRD_SESSION_GET_CLASS (session);
+              uint32_t depressed_mods =
+                ei_event_keyboard_get_xkb_mods_depressed (event);
               uint32_t latched_mods =
                 ei_event_keyboard_get_xkb_mods_latched (event);
               uint32_t locked_mods =
                 ei_event_keyboard_get_xkb_mods_locked (event);
+              uint32_t group = ei_event_keyboard_get_xkb_group (event);
               gboolean caps_lock_state;
               gboolean num_lock_state;
+
+              priv->xkb_depressed_mods = depressed_mods;
+              priv->xkb_latched_mods = latched_mods;
+              priv->xkb_locked_mods = locked_mods;
+              xkb_state_update_mask (priv->xkb_state,
+                                     depressed_mods, latched_mods,
+                                     locked_mods, 0, 0, group);
 
               caps_lock_state =
                 !!((latched_mods | locked_mods) &
